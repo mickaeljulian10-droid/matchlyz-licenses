@@ -8,23 +8,26 @@ Petit service en ligne (FastAPI) qui :
   - verrouille automatiquement si l'abonnement est annulé.
 
 Aucune donnée bancaire ne transite ici : Stripe gère tout le paiement.
+Stockage = PostgreSQL (base gratuite Neon/Supabase), via la variable DATABASE_URL.
 Configuration = variables d'environnement (voir .env.example). Aucun secret dans le code.
 """
-import os, sqlite3, secrets, string, smtplib, json, time
+import os, secrets, string, smtplib, json, time
 from email.mime.text import MIMEText
 from contextlib import closing
 from fastapi import FastAPI, Request, Form, HTTPException, Header
 from fastapi.responses import JSONResponse
 import stripe
+import psycopg2
+from psycopg2.extras import RealDictCursor
 
 APP_NAME              = "Matchlyz"
 STRIPE_SECRET_KEY     = os.environ.get("STRIPE_SECRET_KEY", "")
 STRIPE_WEBHOOK_SECRET = os.environ.get("STRIPE_WEBHOOK_SECRET", "")
 ADMIN_TOKEN           = os.environ.get("ADMIN_TOKEN", "change-me")
-DB_PATH               = os.environ.get("DB_PATH", "licenses.db")
+DATABASE_URL          = os.environ.get("DATABASE_URL", "")  # ex: postgresql://user:pass@host/db?sslmode=require
 DEFAULT_SEATS         = int(os.environ.get("DEFAULT_SEATS", "1"))
 # Correspondance price Stripe -> offre. Ex : {"price_123":{"plan":"solo","seats":1}}
-# Sinon on lit les metadata "plan"/"seats" posées sur le Price dans Stripe.
+# Sinon on lit les metadata "plan"/"seats" posées sur le Price/Produit dans Stripe.
 PLANS                 = json.loads(os.environ.get("PLANS_JSON", "{}"))
 # Email (SMTP). Si non configuré, le code est juste imprimé dans les logs.
 SMTP_HOST = os.environ.get("SMTP_HOST", "")
@@ -38,10 +41,26 @@ stripe.api_key = STRIPE_SECRET_KEY
 app = FastAPI(title=f"{APP_NAME} — Licences")
 
 
+class _Conn:
+    """Petit adaptateur : garde le style c.execute(...).fetchone() du code d'origine."""
+    def __init__(self, raw):
+        self._raw = raw
+    def execute(self, sql, params=()):
+        cur = self._raw.cursor()
+        cur.execute(sql, params)
+        return cur
+    def commit(self):
+        self._raw.commit()
+    def close(self):
+        self._raw.close()
+
+
 def db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
+    dsn = DATABASE_URL
+    if dsn and "sslmode=" not in dsn:
+        sep = "&" if "?" in dsn else "?"
+        dsn = f"{dsn}{sep}sslmode=require"
+    return _Conn(psycopg2.connect(dsn, cursor_factory=RealDictCursor))
 
 
 def init_db():
@@ -49,15 +68,18 @@ def init_db():
         c.execute("""CREATE TABLE IF NOT EXISTS licenses(
             code TEXT PRIMARY KEY, email TEXT, plan TEXT, seats INTEGER,
             stripe_customer TEXT, stripe_sub TEXT, status TEXT,
-            created REAL, current_period_end REAL)""")
+            created DOUBLE PRECISION, current_period_end DOUBLE PRECISION)""")
         c.execute("""CREATE TABLE IF NOT EXISTS devices(
             code TEXT, machine_id TEXT, machine_name TEXT,
-            first_seen REAL, last_seen REAL,
+            first_seen DOUBLE PRECISION, last_seen DOUBLE PRECISION,
             PRIMARY KEY(code, machine_id))""")
         c.commit()
 
 
-init_db()
+try:
+    init_db()
+except Exception as e:
+    print("[DB] init différée (DATABASE_URL pas encore prêt ?) :", e)
 
 
 def gen_code():
@@ -66,7 +88,7 @@ def gen_code():
     while True:
         code = f"MLZ-{blk()}-{blk()}-{blk()}"
         with closing(db()) as c:
-            if not c.execute("SELECT 1 FROM licenses WHERE code=?", (code,)).fetchone():
+            if not c.execute("SELECT 1 FROM licenses WHERE code=%s", (code,)).fetchone():
                 return code
 
 
@@ -157,14 +179,14 @@ async def stripe_webhook(request: Request, stripe_signature: str = Header(None))
             plan, seats = plan_for_price(price["id"], price)
             cpe = sub.get("current_period_end") or sub["items"]["data"][0].get("current_period_end", 0)
         with closing(db()) as c:
-            row = c.execute("SELECT code FROM licenses WHERE stripe_sub=?", (sub_id,)).fetchone()
+            row = c.execute("SELECT code FROM licenses WHERE stripe_sub=%s", (sub_id,)).fetchone()
             if row:
                 code = row["code"]
             else:
                 code = gen_code()
                 c.execute("""INSERT INTO licenses
                     (code,email,plan,seats,stripe_customer,stripe_sub,status,created,current_period_end)
-                    VALUES(?,?,?,?,?,?,?,?,?)""",
+                    VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
                     (code, email, plan, seats, cust, sub_id, "active", time.time(), cpe))
                 c.commit()
         send_code_email(email, code, plan, seats)
@@ -174,7 +196,7 @@ async def stripe_webhook(request: Request, stripe_signature: str = Header(None))
         status = "canceled" if t == "customer.subscription.deleted" else obj.get("status", "canceled")
         cpe = obj.get("current_period_end", 0)
         with closing(db()) as c:
-            c.execute("UPDATE licenses SET status=?, current_period_end=? WHERE stripe_sub=?",
+            c.execute("UPDATE licenses SET status=%s, current_period_end=%s WHERE stripe_sub=%s",
                       (status, cpe, sub_id)); c.commit()
 
     return {"received": True}
@@ -184,23 +206,23 @@ async def stripe_webhook(request: Request, stripe_signature: str = Header(None))
 def activate(code: str = Form(...), machine_id: str = Form(...), machine_name: str = Form("")):
     code = code.strip().upper()
     with closing(db()) as c:
-        lic = c.execute("SELECT * FROM licenses WHERE code=?", (code,)).fetchone()
+        lic = c.execute("SELECT * FROM licenses WHERE code=%s", (code,)).fetchone()
         if not lic:
             return JSONResponse({"ok": False, "error": "code_inconnu"}, status_code=404)
         if not license_active(lic):
             return JSONResponse({"ok": False, "error": "abonnement_inactif"}, status_code=402)
-        dev = c.execute("SELECT 1 FROM devices WHERE code=? AND machine_id=?", (code, machine_id)).fetchone()
+        dev = c.execute("SELECT 1 FROM devices WHERE code=%s AND machine_id=%s", (code, machine_id)).fetchone()
         if not dev:
-            n = c.execute("SELECT COUNT(*) n FROM devices WHERE code=?", (code,)).fetchone()["n"]
+            n = c.execute("SELECT COUNT(*) AS n FROM devices WHERE code=%s", (code,)).fetchone()["n"]
             if n >= lic["seats"]:
                 return JSONResponse({"ok": False, "error": "postes_max", "seats": lic["seats"]}, status_code=409)
-            c.execute("INSERT INTO devices(code,machine_id,machine_name,first_seen,last_seen) VALUES(?,?,?,?,?)",
+            c.execute("INSERT INTO devices(code,machine_id,machine_name,first_seen,last_seen) VALUES(%s,%s,%s,%s,%s)",
                       (code, machine_id, machine_name, time.time(), time.time()))
         else:
-            c.execute("UPDATE devices SET last_seen=?, machine_name=? WHERE code=? AND machine_id=?",
+            c.execute("UPDATE devices SET last_seen=%s, machine_name=%s WHERE code=%s AND machine_id=%s",
                       (time.time(), machine_name, code, machine_id))
         c.commit()
-        used = c.execute("SELECT COUNT(*) n FROM devices WHERE code=?", (code,)).fetchone()["n"]
+        used = c.execute("SELECT COUNT(*) AS n FROM devices WHERE code=%s", (code,)).fetchone()["n"]
     return {"ok": True, "plan": lic["plan"], "seats": lic["seats"], "used": used}
 
 
@@ -208,15 +230,15 @@ def activate(code: str = Form(...), machine_id: str = Form(...), machine_name: s
 def check(code: str = Form(...), machine_id: str = Form(...)):
     code = code.strip().upper()
     with closing(db()) as c:
-        lic = c.execute("SELECT * FROM licenses WHERE code=?", (code,)).fetchone()
+        lic = c.execute("SELECT * FROM licenses WHERE code=%s", (code,)).fetchone()
         if not lic:
             return JSONResponse({"ok": False, "error": "code_inconnu"}, status_code=404)
-        dev = c.execute("SELECT 1 FROM devices WHERE code=? AND machine_id=?", (code, machine_id)).fetchone()
+        dev = c.execute("SELECT 1 FROM devices WHERE code=%s AND machine_id=%s", (code, machine_id)).fetchone()
         if not license_active(lic):
             return {"ok": False, "error": "abonnement_inactif"}
         if not dev:
             return {"ok": False, "error": "poste_non_autorise"}
-        c.execute("UPDATE devices SET last_seen=? WHERE code=? AND machine_id=?",
+        c.execute("UPDATE devices SET last_seen=%s WHERE code=%s AND machine_id=%s",
                   (time.time(), code, machine_id)); c.commit()
     return {"ok": True, "plan": lic["plan"]}
 
@@ -226,7 +248,7 @@ def release(code: str = Form(...), machine_id: str = Form(...)):
     # Libère un poste (le client change d'ordinateur).
     code = code.strip().upper()
     with closing(db()) as c:
-        c.execute("DELETE FROM devices WHERE code=? AND machine_id=?", (code, machine_id)); c.commit()
+        c.execute("DELETE FROM devices WHERE code=%s AND machine_id=%s", (code, machine_id)); c.commit()
     return {"ok": True}
 
 
@@ -238,5 +260,5 @@ def admin_licenses(token: str):
         lics = [dict(r) for r in c.execute("SELECT * FROM licenses ORDER BY created DESC").fetchall()]
         for l in lics:
             l["devices"] = [dict(r) for r in c.execute(
-                "SELECT machine_id,machine_name,last_seen FROM devices WHERE code=?", (l["code"],)).fetchall()]
+                "SELECT machine_id,machine_name,last_seen FROM devices WHERE code=%s", (l["code"],)).fetchall()]
     return {"count": len(lics), "licenses": lics}
