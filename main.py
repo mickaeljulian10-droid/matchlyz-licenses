@@ -11,7 +11,7 @@ Aucune donnée bancaire ne transite ici : Stripe gère tout le paiement.
 Stockage = PostgreSQL (base gratuite Neon/Supabase), via la variable DATABASE_URL.
 Configuration = variables d'environnement (voir .env.example). Aucun secret dans le code.
 """
-import os, secrets, string, smtplib, json, time
+import os, secrets, string, smtplib, json, time, urllib.request
 from email.mime.text import MIMEText
 from contextlib import closing
 from fastapi import FastAPI, Request, Form, HTTPException, Header
@@ -36,6 +36,9 @@ SMTP_USER = os.environ.get("SMTP_USER", "")
 SMTP_PASS = os.environ.get("SMTP_PASS", "")
 SMTP_FROM = os.environ.get("SMTP_FROM", SMTP_USER)
 PORTAL_URL = os.environ.get("STRIPE_PORTAL_URL", "")  # lien portail client (annulation) optionnel
+# Envoi d'e-mail via API HTTP Brevo (Render bloque le SMTP sortant). Clé = BREVO_API_KEY.
+BREVO_API_KEY = os.environ.get("BREVO_API_KEY", "").strip()
+SENDER_EMAIL  = os.environ.get("SENDER_EMAIL", SMTP_USER).strip()  # adresse expéditeur vérifiée dans Brevo
 
 stripe.api_key = STRIPE_SECRET_KEY
 app = FastAPI(title=f"{APP_NAME} — Licences")
@@ -95,9 +98,8 @@ def gen_code():
 def send_code_email(email, code, plan, seats):
     if not email:
         print("[EMAIL] pas d'email client — code :", code); return
-    if not SMTP_HOST:
-        print(f"[EMAIL non configuré] code pour {email} : {code} (plan {plan}, {seats} poste(s))"); return
     portal = f"\nGérer ou annuler ton abonnement à tout moment : {PORTAL_URL}\n" if PORTAL_URL else ""
+    subject = f"Ton code {APP_NAME}"
     body = f"""Bonjour,
 
 Merci pour ton abonnement {APP_NAME} !
@@ -116,12 +118,34 @@ Pour activer :
 Bonne analyse !
 L'équipe {APP_NAME}
 """
+    # 1) Brevo (API HTTP) — Render autorise le HTTPS sortant, contrairement au SMTP.
+    if BREVO_API_KEY:
+        try:
+            payload = json.dumps({
+                "sender": {"email": SENDER_EMAIL, "name": APP_NAME},
+                "to": [{"email": email}],
+                "subject": subject,
+                "textContent": body,
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                "https://api.brevo.com/v3/smtp/email", data=payload,
+                headers={"api-key": BREVO_API_KEY, "content-type": "application/json",
+                         "accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                print(f"[EMAIL] code envoyé via Brevo à {email} (HTTP {r.status})")
+        except Exception as e:
+            print(f"[EMAIL] échec Brevo à {email} : {e} — code : {code}")
+        return
+
+    # 2) SMTP classique (souvent bloqué chez l'hébergeur) — sinon simple log.
+    if not SMTP_HOST:
+        print(f"[EMAIL non configuré] code pour {email} : {code} (plan {plan}, {seats} poste(s))"); return
     msg = MIMEText(body, _charset="utf-8")
-    msg["Subject"] = f"Ton code {APP_NAME}"
+    msg["Subject"] = subject
     msg["From"] = SMTP_FROM
     msg["To"] = email
     try:
-        with smtplib.SMTP(SMTP_HOST, SMTP_PORT) as s:
+        with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=15) as s:
             s.starttls(); s.login(SMTP_USER, SMTP_PASS)
             s.sendmail(SMTP_FROM, [email], msg.as_string())
         print(f"[EMAIL] code envoyé à {email}")
