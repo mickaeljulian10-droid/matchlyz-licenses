@@ -1,0 +1,239 @@
+"""
+Foot Session — Serveur de licences
+==================================
+Petit service en ligne (FastAPI) qui :
+  - reçoit les paiements Stripe (webhook) et génère un CODE unique par abonnement,
+  - envoie le code par email au client,
+  - active/vérifie les postes (1 pour solo, 3 pour club), avec limite de postes,
+  - verrouille automatiquement si l'abonnement est annulé.
+
+Aucune donnée bancaire ne transite ici : Stripe gère tout le paiement.
+Configuration = variables d'environnement (voir .env.example). Aucun secret dans le code.
+"""
+import os, sqlite3, secrets, string, smtplib, json, time
+from email.mime.text import MIMEText
+from contextlib import closing
+from fastapi import FastAPI, Request, Form, HTTPException, Header
+from fastapi.responses import JSONResponse
+import stripe
+
+APP_NAME              = "Matchlyz"
+STRIPE_SECRET_KEY     = os.environ.get("STRIPE_SECRET_KEY", "")
+STRIPE_WEBHOOK_SECRET = os.environ.get("STRIPE_WEBHOOK_SECRET", "")
+ADMIN_TOKEN           = os.environ.get("ADMIN_TOKEN", "change-me")
+DB_PATH               = os.environ.get("DB_PATH", "licenses.db")
+DEFAULT_SEATS         = int(os.environ.get("DEFAULT_SEATS", "1"))
+# Correspondance price Stripe -> offre. Ex : {"price_123":{"plan":"solo","seats":1}}
+# Sinon on lit les metadata "plan"/"seats" posées sur le Price dans Stripe.
+PLANS                 = json.loads(os.environ.get("PLANS_JSON", "{}"))
+# Email (SMTP). Si non configuré, le code est juste imprimé dans les logs.
+SMTP_HOST = os.environ.get("SMTP_HOST", "")
+SMTP_PORT = int(os.environ.get("SMTP_PORT", "587"))
+SMTP_USER = os.environ.get("SMTP_USER", "")
+SMTP_PASS = os.environ.get("SMTP_PASS", "")
+SMTP_FROM = os.environ.get("SMTP_FROM", SMTP_USER)
+PORTAL_URL = os.environ.get("STRIPE_PORTAL_URL", "")  # lien portail client (annulation) optionnel
+
+stripe.api_key = STRIPE_SECRET_KEY
+app = FastAPI(title=f"{APP_NAME} — Licences")
+
+
+def db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db():
+    with closing(db()) as c:
+        c.execute("""CREATE TABLE IF NOT EXISTS licenses(
+            code TEXT PRIMARY KEY, email TEXT, plan TEXT, seats INTEGER,
+            stripe_customer TEXT, stripe_sub TEXT, status TEXT,
+            created REAL, current_period_end REAL)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS devices(
+            code TEXT, machine_id TEXT, machine_name TEXT,
+            first_seen REAL, last_seen REAL,
+            PRIMARY KEY(code, machine_id))""")
+        c.commit()
+
+
+init_db()
+
+
+def gen_code():
+    alphabet = string.ascii_uppercase + string.digits
+    blk = lambda: "".join(secrets.choice(alphabet) for _ in range(4))
+    while True:
+        code = f"MLZ-{blk()}-{blk()}-{blk()}"
+        with closing(db()) as c:
+            if not c.execute("SELECT 1 FROM licenses WHERE code=?", (code,)).fetchone():
+                return code
+
+
+def send_code_email(email, code, plan, seats):
+    if not email:
+        print("[EMAIL] pas d'email client — code :", code); return
+    if not SMTP_HOST:
+        print(f"[EMAIL non configuré] code pour {email} : {code} (plan {plan}, {seats} poste(s))"); return
+    portal = f"\nGérer ou annuler ton abonnement à tout moment : {PORTAL_URL}\n" if PORTAL_URL else ""
+    body = f"""Bonjour,
+
+Merci pour ton abonnement {APP_NAME} !
+
+Voici ton code d'activation :
+
+    {code}
+
+Offre : {plan}  ·  Postes autorisés : {seats}
+
+Pour activer :
+  1. Ouvre l'application {APP_NAME}.
+  2. Colle ton code dans l'écran d'activation.
+  3. C'est prêt sur cet ordinateur.
+{portal}
+Bonne analyse !
+L'équipe {APP_NAME}
+"""
+    msg = MIMEText(body, _charset="utf-8")
+    msg["Subject"] = f"Ton code {APP_NAME}"
+    msg["From"] = SMTP_FROM
+    msg["To"] = email
+    try:
+        with smtplib.SMTP(SMTP_HOST, SMTP_PORT) as s:
+            s.starttls(); s.login(SMTP_USER, SMTP_PASS)
+            s.sendmail(SMTP_FROM, [email], msg.as_string())
+        print(f"[EMAIL] code envoyé à {email}")
+    except Exception as e:
+        print(f"[EMAIL] échec envoi à {email} : {e} — code : {code}")
+
+
+def plan_for_price(price_id, price_obj=None):
+    if price_id in PLANS:
+        p = PLANS[price_id]; return p.get("plan", "solo"), int(p.get("seats", 1))
+    plan, seats = "solo", DEFAULT_SEATS
+    md = dict((price_obj or {}).get("metadata") or {})
+    # repli : métadonnées du PRODUIT (on met plan/seats sur le produit dans Stripe ; le prix les hérite)
+    prod = (price_obj or {}).get("product")
+    if isinstance(prod, dict):
+        pmd = prod.get("metadata") or {}
+        for k, v in pmd.items():
+            md.setdefault(k, v)
+    try:
+        seats = int(md.get("seats", seats))
+    except Exception:
+        pass
+    return md.get("plan", plan), seats
+
+
+def license_active(lic):
+    # Statut tenu à jour par les webhooks Stripe. active/trialing/past_due = utilisable.
+    return bool(lic) and lic["status"] in ("active", "trialing", "past_due")
+
+
+@app.get("/health")
+def health():
+    return {"ok": True, "app": APP_NAME}
+
+
+@app.post("/stripe/webhook")
+async def stripe_webhook(request: Request, stripe_signature: str = Header(None)):
+    payload = await request.body()
+    try:
+        event = stripe.Webhook.construct_event(payload, stripe_signature, STRIPE_WEBHOOK_SECRET)
+    except Exception:
+        raise HTTPException(400, "signature invalide")
+    t = event["type"]; obj = event["data"]["object"]
+
+    if t == "checkout.session.completed":
+        sub_id = obj.get("subscription"); cust = obj.get("customer")
+        email = (obj.get("customer_details") or {}).get("email") or obj.get("customer_email")
+        plan, seats, cpe = "solo", DEFAULT_SEATS, 0
+        if sub_id:
+            sub = stripe.Subscription.retrieve(sub_id, expand=["items.data.price.product"])
+            price = sub["items"]["data"][0]["price"]
+            plan, seats = plan_for_price(price["id"], price)
+            cpe = sub.get("current_period_end", 0)
+        with closing(db()) as c:
+            row = c.execute("SELECT code FROM licenses WHERE stripe_sub=?", (sub_id,)).fetchone()
+            if row:
+                code = row["code"]
+            else:
+                code = gen_code()
+                c.execute("""INSERT INTO licenses
+                    (code,email,plan,seats,stripe_customer,stripe_sub,status,created,current_period_end)
+                    VALUES(?,?,?,?,?,?,?,?,?)""",
+                    (code, email, plan, seats, cust, sub_id, "active", time.time(), cpe))
+                c.commit()
+        send_code_email(email, code, plan, seats)
+
+    elif t in ("customer.subscription.updated", "customer.subscription.deleted"):
+        sub_id = obj.get("id")
+        status = "canceled" if t == "customer.subscription.deleted" else obj.get("status", "canceled")
+        cpe = obj.get("current_period_end", 0)
+        with closing(db()) as c:
+            c.execute("UPDATE licenses SET status=?, current_period_end=? WHERE stripe_sub=?",
+                      (status, cpe, sub_id)); c.commit()
+
+    return {"received": True}
+
+
+@app.post("/activate")
+def activate(code: str = Form(...), machine_id: str = Form(...), machine_name: str = Form("")):
+    code = code.strip().upper()
+    with closing(db()) as c:
+        lic = c.execute("SELECT * FROM licenses WHERE code=?", (code,)).fetchone()
+        if not lic:
+            return JSONResponse({"ok": False, "error": "code_inconnu"}, status_code=404)
+        if not license_active(lic):
+            return JSONResponse({"ok": False, "error": "abonnement_inactif"}, status_code=402)
+        dev = c.execute("SELECT 1 FROM devices WHERE code=? AND machine_id=?", (code, machine_id)).fetchone()
+        if not dev:
+            n = c.execute("SELECT COUNT(*) n FROM devices WHERE code=?", (code,)).fetchone()["n"]
+            if n >= lic["seats"]:
+                return JSONResponse({"ok": False, "error": "postes_max", "seats": lic["seats"]}, status_code=409)
+            c.execute("INSERT INTO devices(code,machine_id,machine_name,first_seen,last_seen) VALUES(?,?,?,?,?)",
+                      (code, machine_id, machine_name, time.time(), time.time()))
+        else:
+            c.execute("UPDATE devices SET last_seen=?, machine_name=? WHERE code=? AND machine_id=?",
+                      (time.time(), machine_name, code, machine_id))
+        c.commit()
+        used = c.execute("SELECT COUNT(*) n FROM devices WHERE code=?", (code,)).fetchone()["n"]
+    return {"ok": True, "plan": lic["plan"], "seats": lic["seats"], "used": used}
+
+
+@app.post("/check")
+def check(code: str = Form(...), machine_id: str = Form(...)):
+    code = code.strip().upper()
+    with closing(db()) as c:
+        lic = c.execute("SELECT * FROM licenses WHERE code=?", (code,)).fetchone()
+        if not lic:
+            return JSONResponse({"ok": False, "error": "code_inconnu"}, status_code=404)
+        dev = c.execute("SELECT 1 FROM devices WHERE code=? AND machine_id=?", (code, machine_id)).fetchone()
+        if not license_active(lic):
+            return {"ok": False, "error": "abonnement_inactif"}
+        if not dev:
+            return {"ok": False, "error": "poste_non_autorise"}
+        c.execute("UPDATE devices SET last_seen=? WHERE code=? AND machine_id=?",
+                  (time.time(), code, machine_id)); c.commit()
+    return {"ok": True, "plan": lic["plan"]}
+
+
+@app.post("/release")
+def release(code: str = Form(...), machine_id: str = Form(...)):
+    # Libère un poste (le client change d'ordinateur).
+    code = code.strip().upper()
+    with closing(db()) as c:
+        c.execute("DELETE FROM devices WHERE code=? AND machine_id=?", (code, machine_id)); c.commit()
+    return {"ok": True}
+
+
+@app.get("/admin/licenses")
+def admin_licenses(token: str):
+    if token != ADMIN_TOKEN:
+        raise HTTPException(403, "interdit")
+    with closing(db()) as c:
+        lics = [dict(r) for r in c.execute("SELECT * FROM licenses ORDER BY created DESC").fetchall()]
+        for l in lics:
+            l["devices"] = [dict(r) for r in c.execute(
+                "SELECT machine_id,machine_name,last_seen FROM devices WHERE code=?", (l["code"],)).fetchall()]
+    return {"count": len(lics), "licenses": lics}
