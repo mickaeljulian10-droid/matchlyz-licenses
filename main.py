@@ -139,10 +139,12 @@ def health():
 async def stripe_webhook(request: Request, stripe_signature: str = Header(None)):
     payload = await request.body()
     try:
-        event = stripe.Webhook.construct_event(payload, stripe_signature, STRIPE_WEBHOOK_SECRET)
+        stripe.Webhook.construct_event(payload, stripe_signature, STRIPE_WEBHOOK_SECRET)
     except Exception:
         raise HTTPException(400, "signature invalide")
-    t = event["type"]; obj = event["data"]["object"]
+    # On travaille sur du JSON pur (dict) pour éviter les incompatibilités de version du SDK Stripe.
+    evt = json.loads(payload)
+    t = evt["type"]; obj = evt["data"]["object"]
 
     if t == "checkout.session.completed":
         sub_id = obj.get("subscription"); cust = obj.get("customer")
@@ -150,9 +152,10 @@ async def stripe_webhook(request: Request, stripe_signature: str = Header(None))
         plan, seats, cpe = "solo", DEFAULT_SEATS, 0
         if sub_id:
             sub = stripe.Subscription.retrieve(sub_id, expand=["items.data.price.product"])
+            sub = sub.to_dict_recursive() if hasattr(sub, "to_dict_recursive") else json.loads(str(sub))
             price = sub["items"]["data"][0]["price"]
             plan, seats = plan_for_price(price["id"], price)
-            cpe = sub.get("current_period_end", 0)
+            cpe = sub.get("current_period_end") or sub["items"]["data"][0].get("current_period_end", 0)
         with closing(db()) as c:
             row = c.execute("SELECT code FROM licenses WHERE stripe_sub=?", (sub_id,)).fetchone()
             if row:
