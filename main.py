@@ -24,7 +24,7 @@ APP_NAME              = "Matchlyz"
 STRIPE_SECRET_KEY     = os.environ.get("STRIPE_SECRET_KEY", "")
 STRIPE_WEBHOOK_SECRET = os.environ.get("STRIPE_WEBHOOK_SECRET", "")
 ADMIN_TOKEN           = os.environ.get("ADMIN_TOKEN", "change-me")
-DATABASE_URL          = os.environ.get("DATABASE_URL", "")  # ex: postgresql://user:pass@host/db?sslmode=require
+DATABASE_URL          = os.environ.get("DATABASE_URL", "").strip()  # ex: postgresql://user:pass@host/db?sslmode=require
 DEFAULT_SEATS         = int(os.environ.get("DEFAULT_SEATS", "1"))
 # Correspondance price Stripe -> offre. Ex : {"price_123":{"plan":"solo","seats":1}}
 # Sinon on lit les metadata "plan"/"seats" posées sur le Price/Produit dans Stripe.
