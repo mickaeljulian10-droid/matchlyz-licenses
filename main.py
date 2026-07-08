@@ -26,6 +26,7 @@ STRIPE_WEBHOOK_SECRET = os.environ.get("STRIPE_WEBHOOK_SECRET", "")
 ADMIN_TOKEN           = os.environ.get("ADMIN_TOKEN", "change-me")
 DATABASE_URL          = os.environ.get("DATABASE_URL", "").strip()  # ex: postgresql://user:pass@host/db?sslmode=require
 DEFAULT_SEATS         = int(os.environ.get("DEFAULT_SEATS", "1"))
+TRIAL_DAYS            = int(os.environ.get("TRIAL_DAYS", "15"))  # durée de l'essai gratuit
 # Correspondance price Stripe -> offre. Ex : {"price_123":{"plan":"solo","seats":1}}
 # Sinon on lit les metadata "plan"/"seats" posées sur le Price/Produit dans Stripe.
 PLANS                 = json.loads(os.environ.get("PLANS_JSON", "{}"))
@@ -76,6 +77,11 @@ def init_db():
             code TEXT, machine_id TEXT, machine_name TEXT,
             first_seen DOUBLE PRECISION, last_seen DOUBLE PRECISION,
             PRIMARY KEY(code, machine_id))""")
+        # Essais gratuits : date de fin de l'essai (NULL pour les licences payantes).
+        try:
+            c.execute("ALTER TABLE licenses ADD COLUMN IF NOT EXISTS trial_end DOUBLE PRECISION")
+        except Exception:
+            pass
         c.commit()
 
 
@@ -250,6 +256,40 @@ def activate(code: str = Form(...), machine_id: str = Form(...), machine_name: s
     return {"ok": True, "plan": lic["plan"], "seats": lic["seats"], "used": used}
 
 
+@app.post("/trial")
+def trial(email: str = Form(...), machine_id: str = Form(...), machine_name: str = Form("")):
+    email = email.strip().lower()
+    if "@" not in email or "." not in email:
+        return JSONResponse({"ok": False, "error": "email_invalide"}, status_code=400)
+    now = time.time()
+    with closing(db()) as c:
+        # 1 essai par e-mail
+        row = c.execute("SELECT code, trial_end FROM licenses WHERE plan='trial' AND email=%s", (email,)).fetchone()
+        if row:
+            code = row["code"]; exp = row["trial_end"] or 0
+            dev = c.execute("SELECT 1 FROM devices WHERE code=%s AND machine_id=%s", (code, machine_id)).fetchone()
+            if dev:  # même ordinateur : on laisse reprendre l'essai s'il reste du temps
+                if now > exp:
+                    return JSONResponse({"ok": False, "error": "essai_termine"}, status_code=402)
+                return {"ok": True, "plan": "trial", "trial_end": exp, "code": code}
+            return JSONResponse({"ok": False, "error": "essai_deja_utilise"}, status_code=409)
+        # 1 essai par ordinateur (empêche un nouvel essai avec un autre e-mail sur la même machine)
+        used = c.execute("""SELECT 1 FROM devices d JOIN licenses l ON l.code=d.code
+                            WHERE l.plan='trial' AND d.machine_id=%s""", (machine_id,)).fetchone()
+        if used:
+            return JSONResponse({"ok": False, "error": "essai_deja_utilise_ordinateur"}, status_code=409)
+        code = gen_code()
+        trial_end = now + TRIAL_DAYS * 86400
+        c.execute("""INSERT INTO licenses
+            (code,email,plan,seats,stripe_customer,stripe_sub,status,created,current_period_end,trial_end)
+            VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+            (code, email, "trial", 1, None, None, "trialing", now, 0, trial_end))
+        c.execute("INSERT INTO devices(code,machine_id,machine_name,first_seen,last_seen) VALUES(%s,%s,%s,%s,%s)",
+                  (code, machine_id, machine_name, now, now))
+        c.commit()
+    return {"ok": True, "plan": "trial", "trial_end": trial_end, "code": code}
+
+
 @app.post("/check")
 def check(code: str = Form(...), machine_id: str = Form(...)):
     code = code.strip().upper()
@@ -258,13 +298,16 @@ def check(code: str = Form(...), machine_id: str = Form(...)):
         if not lic:
             return JSONResponse({"ok": False, "error": "code_inconnu"}, status_code=404)
         dev = c.execute("SELECT 1 FROM devices WHERE code=%s AND machine_id=%s", (code, machine_id)).fetchone()
-        if not license_active(lic):
+        if lic["plan"] == "trial":
+            if time.time() > (lic["trial_end"] or 0):
+                return {"ok": False, "error": "essai_termine"}
+        elif not license_active(lic):
             return {"ok": False, "error": "abonnement_inactif"}
         if not dev:
             return {"ok": False, "error": "poste_non_autorise"}
         c.execute("UPDATE devices SET last_seen=%s WHERE code=%s AND machine_id=%s",
                   (time.time(), code, machine_id)); c.commit()
-    return {"ok": True, "plan": lic["plan"]}
+    return {"ok": True, "plan": lic["plan"], "trial_end": lic["trial_end"]}
 
 
 @app.post("/release")
